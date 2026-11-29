@@ -14,7 +14,7 @@ import os
 import re
 import time
 
-from . import dials, tags
+from . import cache_rules, dials, tags
 from .index import STOP
 from .ingest import call_text, plain, step_text
 from .crumbs import Crumb, put_crumb
@@ -64,7 +64,8 @@ ANCHOR_RE = re.compile(r"[\w./-]*\d[\w./-]*")
 LOG_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d pid=\d+ sess=(.*) act=\w+ in=\d+ out=\d+ last=\d+ "
                     r"base=(\d{1,12}|None) tpb=(\d\.\d{4}) r=(\d\.\d{4}) folds=\d+ layer=\d+"
                     r"(?: target=(\d{1,9}) gain=(\d\.\d{4})(?: lay=(\d{1,9})"
-                    r"(?: gear=(lock|low|-) think=\d{1,12} calls=\d{1,9} work=[01] room=(\d{1,12}))?)?)?")  # a line of Engine._log()
+                    r"(?: gear=(lock|low|-) think=\d{1,12} calls=\d{1,9} work=[01] room=(\d{1,12})"
+                    r"(?: cache=(\w+) cr=(\d{1,12}) cw=(\d{1,12}) lost=(\d{1,12}) gap=(\d{1,9}))?)?)?)?")  # a line of Engine._log()
 
 # The dials of a model with their defaults: the ACE rows of the one table (dials.DIALS). Engine.dial_values reads
 # their values for a model; a missing key has its default here.
@@ -284,13 +285,16 @@ def status_lines(root, n=6):
             m = re.match(r"(\S+) pid=\d+ sess=(\S*) act=(\w+) in=(\d+) out=(\d+) .* folds=(\d+) layer=\d+ target=(\d+) ", line)
             if m:
                 g = re.search(r" gear=(lock|low) ", line)
-                last[m.group(2)] = m.groups() + (g.group(1) if g else "",)
+                c = re.search(r" cache=(\w+) cr=\d+ cw=\d+ lost=(\d+) ", line + " ")
+                lost = (c.group(1), int(c.group(2))) if c and c.group(1) not in ("ok", "cold") else None
+                last[m.group(2)] = m.groups() + (g.group(1) if g else "", lost)
     out = []
-    for ts, sess, act, size, sent, folds, target, gear in sorted(last.values())[::-1][:n]:
+    for ts, sess, act, size, sent, folds, target, gear, lost in sorted(last.values(), key=lambda v: v[:8])[::-1][:n]:
         size, sent, target = int(size), int(sent), int(target)
         over = f"  OVER by {sent - target:,}" if sent > target else ""
         out.append(f"{ts}  {sess:<24} {act:<9} in {size:>9,}  sent {sent:>9,}  target {target:>9,}  "
-                   f"{100 * sent // max(1, target):>3}%  folds {folds}{'  gear ' + gear if gear else ''}{over}")
+                   f"{100 * sent // max(1, target):>3}%  folds {folds}{'  gear ' + gear if gear else ''}{over}"
+                   f"{f'  cache {lost[0]}: {lost[1]:,} lost' if lost else ''}")
     return out
 
 
@@ -423,6 +427,8 @@ class Engine:
         self.lockup, self.room, self.downshift, self.turn_fold, self.persist = False, 0, 0.0, False, 0.0  # see _apply()
         self.gear, self.room_now, self._seen = "-", 0, (0, 0)  # the gear ("-": no gearbox), its room in tokens, _interval()
         self._turn_n, self._resumed, self._room_logged = None, False, 0  # see _shift() and _open()
+        self.provider, self.cache_tier = "", None  # the route, and the lease lifetime (seconds) the chat writes at
+        self._cache_reset()
 
     @property
     def name(self):
@@ -442,6 +448,28 @@ class Engine:
                 self.base = max(0, int(p - self.tpb * b))
             elif p > self.base:  # later counts: the tokens per byte of the rest
                 self.tpb = min(TPB_RANGE[1], max(TPB_RANGE[0], (p - self.base) / b))
+
+    def _cache_reset(self):
+        self._pending = None  # (sent_at, blocks, act) of the request sent and not yet answered
+        self._answered = None  # cache_rules.Seen of the last answered request
+        self._cache_note = None  # (cause, cr, cw, lost, gap) of that request, for the next ace.log line
+        self._stored_fold = False  # compress() rewrote the stored history: the next request writes it as a fold
+
+    def cached(self, inp, cr, cw):
+        """The provider's cache counts of the request that it answered (input that no cache held, cache read, cache
+        write): what they say about the vendor's lease (cache_rules.verdict). The next ace.log line carries it."""
+        if self._pending is None:
+            return
+        now = cache_rules.Seen(*self._pending, int(inp or 0), int(cr or 0), int(cw or 0))
+        before, self._pending = self._answered, None
+        cause, lost = cache_rules.verdict(before, now, cache_rules.rules_for(self.model, self.provider), self.cache_tier)
+        gap = int(now.sent_at - before.sent_at) if before is not None else 0
+        self._answered, self._cache_note = now, (cause, now.cr, now.cw, lost, gap)
+
+    def _sending(self, act, messages):
+        """A request goes out: remember it so that cached() can judge its answer."""
+        act = "fold" if self._stored_fold else act
+        self._pending, self._stored_fold = (time.time(), cache_rules.blocks_of(messages), act), False
 
     def tokens(self, nbytes):
         """Tokens of a request of nbytes, by the model's own counts: the larger of two readings. One is the
@@ -643,6 +671,7 @@ class Engine:
         self._fold_bytes, self._landed = 0, None
         self.gear, self.room_now, self._seen = "-", 0, (0, 0)  # _open() reads the gear and the room back from the log
         self._turn_n, self._resumed, self._room_logged = None, False, 0
+        self._cache_reset()
 
     def reset_session(self):
         self.levels, self.layer, self.boundary, self._calls = {}, "", None, None
@@ -706,6 +735,7 @@ class Engine:
         if self._cannot_open(head):  # a layer is a dead end for this model: leave the request as it is
             self._sent, self._fold_est = request_bytes(request_messages), 0
             self._log("pass", self._sent)
+            self._sending("pass", request_messages)
             return None
         if self.lockup and self._calls is None:  # in lockup the interval starts with the chat (a resumed chat: now)
             self._calls = calls_of(turns) if self._resumed else set()
@@ -736,6 +766,7 @@ class Engine:
         if act != "fold" or self.base is None:  # only the count of a request that a fold made sets the gain
             self._fold_est = 0
         self._log(act, size, out is not None, request_messages)
+        self._sending(act, out if out is not None else request_messages)
         return out
 
     def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context=""):
@@ -754,6 +785,7 @@ class Engine:
         if bound is None:
             return messages
         self.compression_count += 1
+        self._stored_fold = True
         self.boundary = None  # the stored history now starts with the layer; the next fold reads it as a turn
         return self._assemble(head, turns, bound)
 
@@ -763,7 +795,10 @@ class Engine:
         (0 when the request holds no layer); the explorer splits the context into base, lay and the exact rest.
         The last fields are the gearbox's: gear (lock, low, or - with no gearbox), think (the thinking in the
         request before ACE, in tokens), calls (the tool calls since the last fold or raise, as the request found
-        them), work (1 when they are work) and room (the research room that the chat holds, in tokens; 0: none)."""
+        them), work (1 when they are work) and room (the research room that the chat holds, in tokens; 0: none).
+        When the provider gave cache counts for the request before (cached()), the line ends with what they say about
+        its lease: cache (the cause, cache_rules.verdict), cr and cw (its cache read and write), lost (the cached
+        tokens it did not read back) and gap (seconds since the request before it)."""
         path = os.path.join(self.root, "ace.log")
         lay = int(self.tokens(len(self.layer.encode("utf-8")))) if layered and self.layer else 0
         think = int(self.tpb * sum(len(reasoning_text(m).encode("utf-8")) for m in request))
@@ -773,6 +808,9 @@ class Engine:
             time.strftime("%Y-%m-%dT%H:%M:%S"), os.getpid(), (self.session or "-")[:LOG_SESS], act, self.tokens(size),
             self.tokens(self._sent), self.last_prompt_tokens, self.base, self.tpb, self.ratio, self.folds,
             self.layer_crumbs, self._ratcheted(), self.gain, lay, self.gear, think, calls, work, self.room_now)
+        if self._cache_note is not None:
+            line = line[:-1] + " cache=%s cr=%d cw=%d lost=%d gap=%d\n" % self._cache_note
+            self._cache_note = None
         try:
             if os.path.getsize(path) > LOG_BYTES:
                 os.replace(path, path + ".1")
